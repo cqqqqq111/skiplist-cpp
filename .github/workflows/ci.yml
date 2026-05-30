@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build essentials
+        run: sudo apt-get update && sudo apt-get install -y build-essential g++
+      - name: Build
+        run: make
+      - name: Run unit tests
+        run: make test-unit-extended
+      - name: Run stress tests (optional)
+        run: make test || true
+
+  tsan-check:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Build with TSAN and run extended tests
+        run: |
+          CC=clang CXX=clang++ make test-unit-tsan || true

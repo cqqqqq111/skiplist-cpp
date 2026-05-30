@@ -1,0 +1,28 @@
+# 编译产物
+bin/
+src/*.o
+tests/*.o
+
+# 运行时数据
+store/
+results/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 临时文件
+*.tmp.*
+nohup.out
+
+# OS
+.DS_Store
+Thumbs.db
