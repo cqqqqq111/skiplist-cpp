@@ -65,18 +65,26 @@ int main(int argc, char* argv[]) {
     std::cout << "Use redis-cli: redis-cli -p " << opts.port << std::endl;
     std::cout << "Press Ctrl-C to stop" << std::endl;
 
-    // 等待 SIGINT / SIGTERM
+    // 阻塞 SIGINT / SIGTERM，防止默认动作直接杀进程
+    // sigwait 要求信号在调用前已被阻塞
     sigset_t sigset;
     sigemptyset(&sigset);
     sigaddset(&sigset, SIGINT);
     sigaddset(&sigset, SIGTERM);
+    ::pthread_sigmask(SIG_BLOCK, &sigset, nullptr);
+
     int sig = 0;
     ::sigwait(&sigset, &sig);
 
     std::cout << "\nShutting down..." << std::endl;
 
-    // 先 dump 持久化
+    // 停止 TTL 后台线程
+    server.ttl().stop_cleanup_thread();
+
+    // dump 全量持久化 → 截断 WAL（数据已在 dump 中）
     server.store().dump(store_cfg.data_file);
+    server.wal().truncate();
+    std::cout << "WAL truncated (data persisted to dump)" << std::endl;
 
     server.stop();
     server.join();

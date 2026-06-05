@@ -30,10 +30,10 @@ class SkipListClient:
 
     def connect(self):
         """建立 TCP 连接"""
-        if self._sock is None:
-            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._sock.settimeout(self._timeout)
-            self._sock.connect((self._host, self._port))
+        self.close()  # 先关闭旧连接
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.settimeout(self._timeout)
+        self._sock.connect((self._host, self._port))
 
     def close(self):
         """关闭连接"""

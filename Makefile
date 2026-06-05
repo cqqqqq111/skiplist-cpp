@@ -8,7 +8,7 @@ NC = \033[0m
 
 # 共享对象文件
 CORE_OBJS = src/node.o src/skiplist.o
-SERVER_OBJS = src/resp_protocol.o
+SERVER_OBJS = src/resp_protocol.o src/wal.o src/ttl_manager.o
 
 .PHONY: all clean distclean help run server test-server test-unit test-unit-extended
 

@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
-#include <shared_mutex>
 #include <fstream>
 #include <atomic>
 #include <vector>
@@ -22,81 +21,76 @@
 
 namespace kvstore {
 
-// 使用单独的头文件定义 Node 和 Iterator，避免重复定义
+static constexpr int MAX_LEVEL_CAP = 32;
 
-// 跳表主类
+// 锁无关 (lock-free) 跳表
+//   - 所有读操作完全无锁 (acquire load)
+//   - 写入用 CAS + 重试循环
+//   - 删除两阶段: 逻辑标记 → 物理摘除
 template<typename K, typename V, typename Compare = std::less<K>>
 class SkipList {
 public:
-    // load_from_file 的返回结构，包含加载与跳过统计以及成功标志
     struct LoadResult {
         size_t loaded = 0;
         size_t skipped = 0;
-        bool ok = true; // false 表示打开文件失败
+        bool ok = true;
     };
 
     using NodeType = Node<K, V>;
     using IteratorType = Iterator<K, V>;
-    
+
     explicit SkipList(const Config& config = Config());
     ~SkipList();
-    
-    // 核心操作
+
+    SkipList(const SkipList&) = delete;
+    SkipList& operator=(const SkipList&) = delete;
+
     bool insert(const K& key, const V& value);
     bool remove(const K& key);
     bool get(const K& key, V& value) const;
     bool contains(const K& key) const;
-    
-    // 批量操作
+
     size_t batch_insert(const std::vector<std::pair<K, V>>& entries);
     std::vector<std::pair<K, V>> range_query(const K& start, const K& end) const;
-    
-    // 迭代器
+
     IteratorType begin() const;
     IteratorType end() const;
     IteratorType begin();
     IteratorType end();
     IteratorType find(const K& key);
-    
-    // 持久化
+
     bool dump_to_file(const std::string& filename = "");
-    // 读取文件并返回 LoadResult（loaded/skipped/ok）
     LoadResult load_from_file(const std::string& filename = "");
-    
-    // 工具方法
-    size_t size() const { return element_count_.load(); }
+
+    size_t size() const { return element_count_.load(std::memory_order_relaxed); }
     bool empty() const { return size() == 0; }
-    int get_current_level() const { return current_level_; }
+    int get_current_level() const { return current_level_.load(std::memory_order_acquire); }
     void clear();
     void display() const;
     void print_stats() const;
-    
+
 private:
     int get_random_level();
     NodeType* create_node(const K& key, const V& value, int level);
-
-    // 用 Compare 判断 key 是否相等（而非 operator==），保持一致性
     bool key_equals(const K& a, const K& b) const {
         return !comp_(a, b) && !comp_(b, a);
     }
 
-    // 无锁版本（调用者必须持有 mutex_）
-    bool insert_unsafe(const K& key, const V& value);
-    bool get_unsafe(const K& key, V& value) const;
-
-private:
     Config config_;
     Compare comp_;
-    
-    int current_level_;
+
+    std::atomic<int> current_level_{0};
     NodeType* header_;
-    std::atomic<size_t> element_count_;
-    
-    mutable std::shared_mutex mutex_;
-    std::mt19937 rng_;
-    std::uniform_real_distribution<double> dist_;
-    
-    // 统计信息
+    std::atomic<size_t> element_count_{0};
+
+    // thread_local RNG (每个线程独立，无锁)
+    static thread_local std::mt19937 tls_rng_;
+    static thread_local std::uniform_real_distribution<double> tls_dist_;
+
+    // 延迟释放列表 (仅在 clear/~SkipList 时释放)
+    mutable std::mutex garbage_mutex_;
+    std::vector<NodeType*> garbage_list_;
+
     mutable std::atomic<size_t> total_inserts_{0};
     mutable std::atomic<size_t> total_deletes_{0};
     mutable std::atomic<size_t> total_searches_{0};

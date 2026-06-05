@@ -12,12 +12,12 @@ int main() {
     // insert
     assert(sl.insert(1, "one"));
     assert(sl.insert(2, "two"));
-    assert(!sl.insert(2, "two-dup")); // duplicate
+    assert(!sl.insert(2, "two-updated")); // duplicate — lock-free 版本会更新值
 
     // get
     std::string v;
     assert(sl.get(1, v) && v == "one");
-    assert(sl.get(2, v) && v == "two");
+    assert(sl.get(2, v) && v == "two-updated"); // 重复插入会原地更新值
     assert(!sl.get(3, v));
 
     // remove

@@ -1,0 +1,19 @@
+version: "3.9"
+
+services:
+  kvserver:
+    build: .
+    container_name: skiplist-kv
+    ports:
+      - "8080:8080"
+    volumes:
+      - store_data:/app/store
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from python.skv_client import SkipListClient; c=SkipListClient();c.connect();print(c.ping())"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  store_data:

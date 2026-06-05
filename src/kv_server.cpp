@@ -21,9 +21,12 @@ static const int RECV_BUF_SIZE = 4096;
 // ==================== 构造 / 析构 ====================
 
 KVServer::KVServer(const Options& opts, const Config& store_cfg)
-    : opts_(opts), store_(store_cfg) {}
+    : opts_(opts), store_cfg_(store_cfg), store_(store_cfg),
+      pool_(static_cast<size_t>(opts.num_threads),
+            static_cast<size_t>(opts.max_connections)) {}
 
 KVServer::~KVServer() {
+    ttl_.stop_cleanup_thread();
     stop();
 }
 
@@ -78,9 +81,32 @@ bool KVServer::start() {
         return false;
     }
 
+    // 打开 WAL 并重放恢复
+    std::string wal_path = store_cfg_.data_file + ".wal";
+    if (wal_.open(wal_path)) {
+        std::cout << "WAL: replaying from " << wal_path << std::endl;
+        size_t recovered = wal_.replay(store_, &ttl_);
+        std::cout << "WAL: recovered " << recovered << " entries" << std::endl;
+    } else {
+        std::cerr << "WAL: failed to open " << wal_path << std::endl;
+    }
+
+    // 启动 TTL 后台清理线程
+    ttl_.start_cleanup_thread(&store_);
+
     running_.store(true, std::memory_order_release);
     acceptor_thread_ = std::thread(&KVServer::accept_loop, this);
     return true;
+}
+
+void KVServer::register_client_fd(int fd) {
+    std::lock_guard<std::mutex> lock(client_fds_mutex_);
+    client_fds_.insert(fd);
+}
+
+void KVServer::unregister_client_fd(int fd) {
+    std::lock_guard<std::mutex> lock(client_fds_mutex_);
+    client_fds_.erase(fd);
 }
 
 void KVServer::stop() {
@@ -93,19 +119,25 @@ void KVServer::stop() {
         ::close(server_fd_);
         server_fd_ = -1;
     }
+
+    // 关闭所有活跃客户端 fd 唤醒池中阻塞在 recv 的工作线程
+    {
+        std::lock_guard<std::mutex> lock(client_fds_mutex_);
+        for (int fd : client_fds_) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+        }
+        client_fds_.clear();
+    }
+
+    // worker 的 recv 被唤醒后立即退出，join 可在秒级完成
+    pool_.shutdown();
 }
 
 void KVServer::join() {
     if (acceptor_thread_.joinable()) {
         acceptor_thread_.join();
     }
-
-    // 等待所有客户端线程退出
-    std::lock_guard<std::mutex> lock(threads_mutex_);
-    for (auto& t : client_threads_) {
-        if (t.joinable()) t.join();
-    }
-    client_threads_.clear();
 }
 
 // ==================== Accept 循环 ====================
@@ -118,47 +150,32 @@ void KVServer::accept_loop() {
                                   reinterpret_cast<struct sockaddr*>(&client_addr),
                                   &addr_len);
         if (client_fd < 0) {
-            if (errno == EINTR || errno == EBADF) {
-                // 信号中断或 socket 已关闭
-                break;
-            }
+            if (errno == EINTR || errno == EBADF) break;
             std::cerr << "accept() failed: " << std::strerror(errno) << std::endl;
             continue;
         }
 
-        // 连接数限制
-        if (active_connections_.load(std::memory_order_relaxed) >= opts_.max_connections) {
-            const char* msg = "-ERR max connections reached\r\n";
-            if (::write(client_fd, msg, std::strlen(msg)) < 0) { /* best effort */ }
-            ::close(client_fd);
-            continue;
-        }
-
-        // SO_RCVTIMEO
+        // 设置超时
         struct timeval tv{};
         tv.tv_sec = opts_.socket_timeout_sec;
         ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        // 启动处理线程
         active_connections_.fetch_add(1, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lock(threads_mutex_);
-            client_threads_.emplace_back(&KVServer::handle_client, this, client_fd);
-        }
-    }
 
-    // Acceptor 退出后：停止标记已设置，等待所有连接线程结束
-    std::lock_guard<std::mutex> lock(threads_mutex_);
-    for (auto& t : client_threads_) {
-        if (t.joinable()) t.join();
+        // 投递到线程池；队列满时阻塞
+        pool_.enqueue([this, client_fd]() {
+            handle_client(client_fd);
+            active_connections_.fetch_sub(1, std::memory_order_relaxed);
+        });
     }
-    client_threads_.clear();
 }
 
 // ==================== 客户端处理 ====================
 
 void KVServer::handle_client(int client_fd) {
+    register_client_fd(client_fd);
+
     resp::Parser parser;
     char buf[RECV_BUF_SIZE];
 
@@ -180,13 +197,12 @@ void KVServer::handle_client(int client_fd) {
                 ssize_t written = ::send(client_fd, wbuf, to_write, MSG_NOSIGNAL);
                 if (written < 0) {
                     if (errno == EINTR) continue;
-                    goto close_conn; // 写入失败，断开
+                    goto close_conn;
                 }
                 wbuf += written;
                 to_write -= written;
             }
 
-            // QUIT 命令直接断开
             if (cmd.type == resp::Type::Array && !cmd.array.empty() &&
                 cmd.array[0].type == resp::Type::BulkStr &&
                 cmd.array[0].str == "QUIT") {
@@ -196,8 +212,8 @@ void KVServer::handle_client(int client_fd) {
     }
 
 close_conn:
+    unregister_client_fd(client_fd);
     ::close(client_fd);
-    active_connections_.fetch_sub(1, std::memory_order_relaxed);
 }
 
 // ==================== 命令分发 ====================
@@ -227,12 +243,34 @@ resp::Value KVServer::execute(const resp::Value& command) {
         if (args.size() < 3) return resp::err("wrong number of arguments for SET");
         std::string key = args[1].str;
         std::string val = args[2].str;
+
+        // 解析 EX seconds 参数
+        int64_t ttl_sec = -1;
+        for (size_t i = 3; i + 1 < args.size(); i++) {
+            auto opt = args[i].str;
+            std::transform(opt.begin(), opt.end(), opt.begin(),
+                           [](unsigned char c) { return std::toupper(c); });
+            if (opt == "EX") {
+                ttl_sec = std::strtoll(args[++i].str.c_str(), nullptr, 10);
+            }
+        }
+
+        if (!wal_.append_set("default", key, val, ttl_sec)) {
+            return resp::err("WAL write failed");
+        }
         store_.put("default", key, val);
+        if (ttl_sec > 0) {
+            ttl_.set_ttl("default", key, ttl_sec);
+        }
         return resp::ok();
     }
 
     if (cmd == "GET") {
         if (args.size() < 2) return resp::err("wrong number of arguments for GET");
+        // 惰性过期检查
+        if (ttl_.check_and_expire("default", args[1].str, store_)) {
+            return resp::null_bulk();
+        }
         std::string val;
         if (store_.get("default", args[1].str, val)) {
             return resp::bulk_string(val);
@@ -244,13 +282,19 @@ resp::Value KVServer::execute(const resp::Value& command) {
         if (args.size() < 2) return resp::err("wrong number of arguments for DEL");
         int64_t deleted = 0;
         for (size_t i = 1; i < args.size(); i++) {
-            if (store_.del("default", args[i].str)) deleted++;
+            wal_.append_del("default", args[i].str);
+            if (store_.del("default", args[i].str)) {
+                ttl_.remove("default", args[i].str);
+                deleted++;
+            }
         }
         return resp::integer(deleted);
     }
 
     if (cmd == "EXISTS") {
         if (args.size() < 2) return resp::err("wrong number of arguments for EXISTS");
+        // 惰性过期：如果已过期，视为不存在
+        ttl_.check_and_expire("default", args[1].str, store_);
         bool found = store_.exists("default", args[1].str);
         return resp::integer(found ? 1 : 0);
     }
@@ -329,7 +373,37 @@ resp::Value KVServer::execute(const resp::Value& command) {
         oss << "# KVServer Stats\r\n";
         oss << "total_size:" << store_.total_size() << "\r\n";
         oss << "active_connections:" << active_connections_.load() << "\r\n";
+        oss << "pool_workers:" << opts_.num_threads << "\r\n";
+        oss << "pool_active:" << pool_.active_count() << "\r\n";
+        oss << "pool_pending:" << pool_.pending_count() << "\r\n";
         return resp::bulk_string(oss.str());
+    }
+
+    if (cmd == "EXPIRE") {
+        if (args.size() < 3) return resp::err("wrong number of arguments for EXPIRE");
+        std::string key = args[1].str;
+        int64_t ttl_sec = std::strtoll(args[2].str.c_str(), nullptr, 10);
+        if (ttl_sec <= 0) return resp::err("invalid TTL");
+        // 检查 key 是否存在
+        ttl_.check_and_expire("default", key, store_);
+        if (!store_.exists("default", key)) return resp::integer(0);
+        wal_.append_expire("default", key, ttl_sec);
+        ttl_.set_ttl("default", key, ttl_sec);
+        return resp::integer(1);
+    }
+
+    if (cmd == "PERSIST") {
+        if (args.size() < 2) return resp::err("wrong number of arguments for PERSIST");
+        wal_.append_persist("default", args[1].str);
+        return resp::integer(ttl_.persist("default", args[1].str) ? 1 : 0);
+    }
+
+    if (cmd == "TTL") {
+        if (args.size() < 2) return resp::err("wrong number of arguments for TTL");
+        // 先检查是否已过期
+        ttl_.check_and_expire("default", args[1].str, store_);
+        if (!store_.exists("default", args[1].str)) return resp::integer(-2);
+        return resp::integer(ttl_.get_ttl("default", args[1].str));
     }
 
     if (cmd == "QUIT") {
@@ -340,12 +414,33 @@ resp::Value KVServer::execute(const resp::Value& command) {
 
     if (cmd == "NS_SET") {
         if (args.size() < 4) return resp::err("usage: NS_SET ns key value");
-        store_.put(args[1].str, args[2].str, args[3].str);
+        std::string ns = args[1].str, key = args[2].str, val = args[3].str;
+
+        int64_t ttl_sec = -1;
+        for (size_t i = 4; i + 1 < args.size(); i++) {
+            auto opt = args[i].str;
+            std::transform(opt.begin(), opt.end(), opt.begin(),
+                           [](unsigned char c) { return std::toupper(c); });
+            if (opt == "EX") {
+                ttl_sec = std::strtoll(args[++i].str.c_str(), nullptr, 10);
+            }
+        }
+
+        if (!wal_.append_set(ns, key, val, ttl_sec)) {
+            return resp::err("WAL write failed");
+        }
+        store_.put(ns, key, val);
+        if (ttl_sec > 0) {
+            ttl_.set_ttl(ns, key, ttl_sec);
+        }
         return resp::ok();
     }
 
     if (cmd == "NS_GET") {
         if (args.size() < 3) return resp::err("usage: NS_GET ns key");
+        if (ttl_.check_and_expire(args[1].str, args[2].str, store_)) {
+            return resp::null_bulk();
+        }
         std::string val;
         if (store_.get(args[1].str, args[2].str, val)) {
             return resp::bulk_string(val);
@@ -355,7 +450,9 @@ resp::Value KVServer::execute(const resp::Value& command) {
 
     if (cmd == "NS_DEL") {
         if (args.size() < 3) return resp::err("usage: NS_DEL ns key");
+        wal_.append_del(args[1].str, args[2].str);
         bool ok = store_.del(args[1].str, args[2].str);
+        if (ok) ttl_.remove(args[1].str, args[2].str);
         return resp::integer(ok ? 1 : 0);
     }
 
